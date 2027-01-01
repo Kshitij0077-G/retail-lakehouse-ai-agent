@@ -10,6 +10,15 @@ $script:CurrentStep = 0
 $script:Activity = ""
 $script:DagRunId = $null
 
+$script:LauncherStateRoot = Join-Path $env:TEMP "retail-lakehouse-ai-agent-launcher"
+$script:StreamlitTerminalTitle = "Retail Lakehouse - Streamlit"
+$script:DuckDbTerminalTitle = "Retail Lakehouse - DuckDB UI"
+$script:StreamlitTerminalPidFile = Join-Path $script:LauncherStateRoot "streamlit-terminal.pid"
+$script:DuckDbTerminalPidFile = Join-Path $script:LauncherStateRoot "duckdb-terminal.pid"
+$script:ProjectBrowserMarker = "retail-lakehouse-ai-agent-browser-profile"
+$script:ProjectBrowserProfileRoot = Join-Path $env:TEMP $script:ProjectBrowserMarker
+$script:ProjectBrowserPidFile = Join-Path $script:LauncherStateRoot "project-browser.pid"
+
 function Write-LauncherTitle {
     param([string]$Title)
 
@@ -286,7 +295,8 @@ function Stop-ProcessOnPort {
 function Stop-DuckDbUiProcess {
     $processes = Get-CimInstance Win32_Process -Filter "Name = 'duckdb.exe'" |
         Where-Object {
-            $_.CommandLine -like "*-ui*" -and $_.CommandLine -like "*dev.duckdb*"
+            ($_.CommandLine -like "*-ui*" -or $_.CommandLine -like "*start_ui_server*") -and
+            $_.CommandLine -like "*dev.duckdb*"
         }
 
     if (-not $processes) {
@@ -300,14 +310,217 @@ function Stop-DuckDbUiProcess {
     }
 }
 
+function Save-LauncherPid {
+    param(
+        [string]$PidFile,
+        [int]$ProcessId
+    )
+
+    if (-not (Test-Path $script:LauncherStateRoot)) {
+        New-Item -ItemType Directory -Force $script:LauncherStateRoot | Out-Null
+    }
+
+    Set-Content -LiteralPath $PidFile -Value $ProcessId -Encoding ASCII
+}
+
+function Close-LauncherTerminal {
+    param(
+        [string]$Name,
+        [string]$PidFile,
+        [string]$Title
+    )
+
+    $candidateIds = @()
+
+    if (Test-Path $PidFile) {
+        $savedPidText = Get-Content -LiteralPath $PidFile -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+
+        $savedPid = 0
+        if ([int]::TryParse([string]$savedPidText, [ref]$savedPid)) {
+            $candidateIds += $savedPid
+        }
+    }
+
+    $matchingProcesses = Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe' OR Name = 'pwsh.exe'" |
+        Where-Object {
+            $_.ProcessId -ne $PID -and $_.CommandLine -like "*$Title*"
+        }
+
+    if ($matchingProcesses) {
+        $candidateIds += @($matchingProcesses | Select-Object -ExpandProperty ProcessId)
+    }
+
+    $candidateIds = @(
+        $candidateIds |
+            Where-Object { $_ -gt 0 -and $_ -ne $PID } |
+            Select-Object -Unique
+    )
+
+    if (-not $candidateIds) {
+        Write-Host "      $Name terminal is not running." -ForegroundColor DarkGray
+        Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+        return
+    }
+
+    foreach ($candidateId in $candidateIds) {
+        $process = Get-CimInstance Win32_Process -Filter "ProcessId = $candidateId" |
+            Select-Object -First 1
+
+        if (-not $process) {
+            continue
+        }
+
+        if ($process.Name -notin @("powershell.exe", "pwsh.exe")) {
+            continue
+        }
+
+        if ($process.CommandLine -notlike "*$Title*") {
+            continue
+        }
+
+        Write-Host "      Closing $Name terminal PID $candidateId..." -ForegroundColor DarkGray
+        Stop-Process -Id $candidateId -Force -ErrorAction SilentlyContinue
+    }
+
+    Remove-Item -LiteralPath $PidFile -Force -ErrorAction SilentlyContinue
+}
+
+function Get-ProjectBrowserExe {
+    $candidates = @(
+        "C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        "C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        "C:\Program Files\Google\Chrome\Application\chrome.exe",
+        "C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"
+    )
+
+    foreach ($candidate in $candidates) {
+        if (Test-Path $candidate) {
+            return $candidate
+        }
+    }
+
+    return $null
+}
+
+function Open-ProjectBrowserPage {
+    param(
+        [string]$Name,
+        [string]$Url
+    )
+
+    $browserExe = Get-ProjectBrowserExe
+
+    if (-not $browserExe) {
+        Write-Host "      Dedicated browser not found. Opening $Name in default browser." -ForegroundColor Yellow
+        Write-Host "      Browser auto-close will not work for this page." -ForegroundColor Yellow
+        Start-Process $Url
+        return
+    }
+
+    if (-not (Test-Path $script:LauncherStateRoot)) {
+        New-Item -ItemType Directory -Force $script:LauncherStateRoot | Out-Null
+    }
+
+    if (-not (Test-Path $script:ProjectBrowserProfileRoot)) {
+        New-Item -ItemType Directory -Force $script:ProjectBrowserProfileRoot | Out-Null
+    }
+
+    $arguments = @(
+        "`"--user-data-dir=$script:ProjectBrowserProfileRoot`"",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--disable-session-crashed-bubble",
+        "--new-window",
+        $Url
+    )
+
+    Write-Host "      Opening $Name in dedicated project browser window..." -ForegroundColor DarkGray
+    $browserProcess = Start-Process -FilePath $browserExe -ArgumentList $arguments -PassThru
+    Save-LauncherPid $script:ProjectBrowserPidFile $browserProcess.Id
+}
+
+function Close-ProjectBrowserWindow {
+    $candidateIds = @()
+
+    if (Test-Path $script:ProjectBrowserPidFile) {
+        $savedPidText = Get-Content -LiteralPath $script:ProjectBrowserPidFile -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+
+        $savedPid = 0
+        if ([int]::TryParse([string]$savedPidText, [ref]$savedPid)) {
+            $candidateIds += $savedPid
+        }
+    }
+
+    $matchingProcesses = Get-CimInstance Win32_Process -Filter "Name = 'msedge.exe' OR Name = 'chrome.exe'" |
+        Where-Object {
+            $_.CommandLine -like "*$script:ProjectBrowserMarker*" -and
+            $_.CommandLine -notlike "*--type=*"
+        }
+
+    if ($matchingProcesses) {
+        $candidateIds += @($matchingProcesses | Select-Object -ExpandProperty ProcessId)
+    }
+
+    $candidateIds = @(
+        $candidateIds |
+            Where-Object { $_ -gt 0 } |
+            Select-Object -Unique
+    )
+
+    if (-not $candidateIds) {
+        Write-Host "      Streamlit and DuckDB browser window is not running." -ForegroundColor DarkGray
+        Remove-Item -LiteralPath $script:ProjectBrowserPidFile -Force -ErrorAction SilentlyContinue
+        return
+    }
+
+    foreach ($candidateId in $candidateIds) {
+        $process = Get-CimInstance Win32_Process -Filter "ProcessId = $candidateId" |
+            Select-Object -First 1
+
+        if (-not $process) {
+            continue
+        }
+
+        if ($process.Name -notin @("msedge.exe", "chrome.exe")) {
+            continue
+        }
+
+        if ($process.CommandLine -notlike "*$script:ProjectBrowserMarker*") {
+            continue
+        }
+
+        if ($process.CommandLine -like "*--type=*") {
+            continue
+        }
+
+        Write-Host "      Closing Streamlit and DuckDB browser window PID $candidateId..." -ForegroundColor DarkGray
+
+        $browserProcess = Get-Process -Id $candidateId -ErrorAction SilentlyContinue
+        if ($browserProcess -and $browserProcess.MainWindowHandle -ne 0) {
+            $browserProcess.CloseMainWindow() | Out-Null
+            Start-Sleep -Seconds 2
+        }
+
+        $stillRunning = Get-Process -Id $candidateId -ErrorAction SilentlyContinue
+        if ($stillRunning) {
+            Stop-Process -Id $candidateId -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    Remove-Item -LiteralPath $script:ProjectBrowserPidFile -Force -ErrorAction SilentlyContinue
+}
+
 function Start-StreamlitWindow {
     if (Test-PortListening 8501) {
         Write-Host "      Streamlit already running on port 8501." -ForegroundColor DarkGray
         return
     }
 
-    $command = "Set-Location -LiteralPath '$ProjectRoot'; uv run streamlit run app.py"
-    Start-Process powershell.exe -ArgumentList @("-NoExit", "-Command", $command)
+    $command = "`$host.UI.RawUI.WindowTitle = '$script:StreamlitTerminalTitle'; Set-Location -LiteralPath '$ProjectRoot'; uv run streamlit run app.py"
+    $terminalProcess = Start-Process powershell.exe -ArgumentList @("-NoExit", "-Command", $command) -PassThru
+    Save-LauncherPid $script:StreamlitTerminalPidFile $terminalProcess.Id
 }
 
 function Start-Project {
@@ -382,7 +595,7 @@ function Start-Project {
                 Test-HttpOk "http://localhost:8501"
             }
 
-            Start-Process "http://localhost:8501"
+            Open-ProjectBrowserPage "Streamlit UI" "http://localhost:8501"
             Start-Process "http://localhost:8080"
         }
 
@@ -399,7 +612,7 @@ function Start-Project {
 
 function Stop-Project {
     Write-LauncherTitle "STOP PROJECT"
-    Initialize-Progress "Stopping Retail Lakehouse Project" 5
+    Initialize-Progress "Stopping Retail Lakehouse Project" 7
 
     try {
         Invoke-LauncherStep "Stop Streamlit" {
@@ -443,6 +656,17 @@ function Stop-Project {
             }
         }
 
+        Invoke-LauncherStep "Close Streamlit and DuckDB terminals" {
+            Close-LauncherTerminal "Streamlit" $script:StreamlitTerminalPidFile $script:StreamlitTerminalTitle
+            Close-LauncherTerminal "DuckDB UI" $script:DuckDbTerminalPidFile $script:DuckDbTerminalTitle
+            Start-Sleep -Seconds 1
+        }
+
+        Invoke-LauncherStep "Close Streamlit and DuckDB browser window" {
+            Close-ProjectBrowserWindow
+            Start-Sleep -Seconds 1
+        }
+
         Show-ProgressSummary "STOP COMPLETED"
         Write-Host ""
         Write-Host "Project stopped. Docker volumes and data are preserved." -ForegroundColor Green
@@ -472,21 +696,25 @@ function Open-DuckDbUi {
         Invoke-LauncherStep "Open DuckDB UI window" {
             $existing = Get-CimInstance Win32_Process -Filter "Name = 'duckdb.exe'" |
                 Where-Object {
-                    $_.CommandLine -like "*-ui*" -and $_.CommandLine -like "*dev.duckdb*"
+                    ($_.CommandLine -like "*-ui*" -or $_.CommandLine -like "*start_ui_server*") -and
+                    $_.CommandLine -like "*dev.duckdb*"
                 }
 
             if ($existing) {
                 Write-Host "      DuckDB UI already running. Opening browser page." -ForegroundColor DarkGray
-                Start-Process "http://localhost:4213"
+                Open-ProjectBrowserPage "DuckDB UI" "http://localhost:4213"
                 return
             }
 
-            $command = "Set-Location -LiteralPath '$ProjectRoot'; duckdb -ui dbt\retail_lakehouse\dev.duckdb"
-            Start-Process powershell.exe -ArgumentList @("-NoExit", "-Command", $command)
+            $command = "`$host.UI.RawUI.WindowTitle = '$script:DuckDbTerminalTitle'; Set-Location -LiteralPath '$ProjectRoot'; duckdb -interactive -cmd 'LOAD ui; CALL start_ui_server();' dbt\retail_lakehouse\dev.duckdb"
+            $terminalProcess = Start-Process powershell.exe -ArgumentList @("-NoExit", "-Command", $command) -PassThru
+            Save-LauncherPid $script:DuckDbTerminalPidFile $terminalProcess.Id
 
             Wait-Until "DuckDB UI" 60 {
                 Test-HttpOk "http://localhost:4213"
             }
+
+            Open-ProjectBrowserPage "DuckDB UI" "http://localhost:4213"
         }
 
         Show-ProgressSummary "DUCKDB UI OPENED"
